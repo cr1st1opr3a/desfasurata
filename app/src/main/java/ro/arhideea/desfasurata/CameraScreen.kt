@@ -11,6 +11,11 @@ import android.hardware.SensorManager
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import android.hardware.camera2.CaptureRequest
+import androidx.camera.camera2.interop.Camera2CameraControl
+import androidx.camera.camera2.interop.CaptureRequestOptions
+import androidx.camera.camera2.interop.ExperimentalCamera2Interop
+import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
@@ -101,6 +106,18 @@ fun CameraScreen(session: Session, version: Int, changed: () -> Unit, onEdit: ()
     }
 }
 
+@androidx.annotation.OptIn(ExperimentalCamera2Interop::class)
+private fun setLock(camera: Camera?, locked: Boolean) {
+    camera ?: return
+    runCatching {
+        Camera2CameraControl.from(camera.cameraControl).captureRequestOptions =
+            CaptureRequestOptions.Builder()
+                .setCaptureRequestOption(CaptureRequest.CONTROL_AE_LOCK, locked)
+                .setCaptureRequestOption(CaptureRequest.CONTROL_AWB_LOCK, locked)
+                .build()
+    }
+}
+
 @Composable
 private fun CameraContent(session: Session, version: Int, changed: () -> Unit, onEdit: () -> Unit) {
     val ctx = LocalContext.current
@@ -110,6 +127,9 @@ private fun CameraContent(session: Session, version: Int, changed: () -> Unit, o
     var busy by remember { mutableStateOf(false) }
     var ghostOn by remember { mutableStateOf(true) }
     var confirmNew by remember { mutableStateOf(false) }
+    var camera by remember { mutableStateOf<Camera?>(null) }
+    // same exposure and colour for the whole strip: lock after the first photo
+    LaunchedEffect(camera, session.shots.isEmpty()) { setLock(camera, session.shots.isNotEmpty()) }
 
     val capture = remember {
         ImageCapture.Builder()
@@ -127,7 +147,7 @@ private fun CameraContent(session: Session, version: Int, changed: () -> Unit, o
                 .setResolutionSelector(ResolutionSelector.Builder().setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY).build())
                 .build().also { it.setSurfaceProvider(previewView.surfaceProvider) }
             provider.unbindAll()
-            provider.bindToLifecycle(lifecycle, CameraSelector.DEFAULT_BACK_CAMERA, preview, capture)
+            camera = provider.bindToLifecycle(lifecycle, CameraSelector.DEFAULT_BACK_CAMERA, preview, capture)
         }, ContextCompat.getMainExecutor(ctx))
         onDispose { runCatching { future.get().unbindAll() } }
     }
@@ -200,6 +220,7 @@ private fun CameraContent(session: Session, version: Int, changed: () -> Unit, o
         ) {
             Column(Modifier.width(90.dp)) {
                 Text("${session.shots.size} photos", color = Color.White, fontSize = 14.sp)
+                if (session.shots.isNotEmpty()) Text("exposure locked", color = Color.LightGray, fontSize = 11.sp)
                 lastScore?.let {
                     Text(if (it > 0.5f) "aligned" else "check join", color = if (it > 0.5f) Color(0xFF7CD67C) else Color(0xFFFFB74D), fontSize = 12.sp)
                 }

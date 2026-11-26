@@ -7,7 +7,6 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -20,6 +19,7 @@ import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -36,6 +36,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.ColorMatrix
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipRect
@@ -74,6 +76,8 @@ fun EditorScreen(session: Session, version: Int, changed: () -> Unit, onBack: ()
         Row(Modifier.fillMaxWidth().padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
             TextButton(onClick = onBack) { Text("‹ Camera") }
             Spacer(Modifier.weight(1f))
+            FilterChip(selected = session.evenLight, onClick = { session.evenLight = !session.evenLight; changed() },
+                label = { Text("Even light") })
             TextButton(onClick = { zoom = (zoom / 1.4f).coerceAtLeast(0.3f) }) { Text("−") }
             TextButton(onClick = { zoom = (zoom * 1.4f).coerceAtMost(4f) }) { Text("+") }
             Button(enabled = !exporting && session.shots.isNotEmpty(), onClick = {
@@ -98,7 +102,7 @@ fun EditorScreen(session: Session, version: Int, changed: () -> Unit, onBack: ()
         }
 
         Text(
-            "Tap a photo, then drag it to line it up with its neighbour (it turns see-through). Drag the yellow handles to move a join onto a fence or gap.",
+            "Tap a photo to select it (blue frame), then drag it to line it up — it turns see-through. Drag the yellow handles to move a join onto a fence or gap.",
             color = Color.LightGray, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 12.dp)
         )
 
@@ -106,32 +110,34 @@ fun EditorScreen(session: Session, version: Int, changed: () -> Unit, onBack: ()
             if (session.shots.isEmpty()) return@Box
             // force read so the canvas redraws after edits
             val tick = version + local
+            val gains = remember(version, session.evenLight) {
+                if (session.evenLight) Light.gains(session, bitmaps) else null
+            }
             val handleR = with(density) { 14.dp.toPx() }
 
             Canvas(
                 Modifier.fillMaxSize()
-                    .pointerInput(session.shots.size) {
-                        detectTapGestures { p ->
-                            val g = Geo(session, size.height.toFloat(), zoom, pan)
-                            selected = g.photoAt(p.x)
-                        }
-                    }
-                    .pointerInput(session.shots.size, zoom, selected) {
+                    .pointerInput(session.shots.size, zoom) {
+                        val slop = viewConfiguration.touchSlop
                         awaitEachGesture {
                             val down = awaitFirstDown()
                             val g = Geo(session, size.height.toFloat(), zoom, pan)
                             val seam = g.seamNear(down.position, handleR * 2.2f)
-                            val photo = if (seam < 0 && selected >= 1 && g.photoAt(down.position.x) == selected) selected else -1
-                            var dragged = false
+                            val under = g.photoAt(down.position.x)
+                            val photo = if (seam < 0 && under >= 1 && under == selected) under else -1
+                            var travel = Offset.Zero
+                            var dragging = false
                             while (true) {
                                 val ev = awaitPointerEvent()
                                 val ch = ev.changes.firstOrNull() ?: break
                                 if (!ch.pressed) break
                                 val d = ch.positionChange()
-                                if (abs(d.x) + abs(d.y) > 0f) dragged = true
+                                travel += d
+                                if (!dragging && travel.getDistance() > slop) dragging = true
+                                if (!dragging) continue
                                 when {
                                     seam >= 0 -> { session.shots[seam].cut += d.x / g.ppu; session.clampCuts() }
-                                    photo >= 1 && dragged -> {
+                                    photo >= 1 -> {
                                         moving = photo
                                         val s = session.shots[photo]
                                         s.dx += d.x / g.ppu; s.dy += d.y / g.ppu
@@ -140,23 +146,29 @@ fun EditorScreen(session: Session, version: Int, changed: () -> Unit, onBack: ()
                                     }
                                     else -> pan += d.x
                                 }
-                                if (dragged) ch.consume()
+                                ch.consume()
                                 local++
                             }
+                            if (!dragging) {
+                                // a tap: select / deselect the photo under the finger
+                                selected = if (seam >= 0) seam else if (under == selected) -1 else under
+                            }
                             if (moving >= 0) {
-                                // after moving, put the join back in the middle of the overlap
                                 val s = session.shots[moving]
                                 s.cut = (session.aspect - s.dx).coerceAtLeast(0f) / 2f
                                 session.clampCuts()
                             }
                             moving = -1
                             local++
-                            if (dragged && (seam >= 0 || photo >= 1)) changed()
+                            if (dragging && (seam >= 0 || photo >= 1)) changed()
                         }
                     }
             ) {
                 if (tick < 0) return@Canvas
                 val g = Geo(session, size.height, zoom, pan)
+                fun filt(i: Int) = gains?.getOrNull(i)?.let { k ->
+                    ColorFilter.colorMatrix(ColorMatrix().apply { setToScale(k[0], k[1], k[2], 1f) })
+                }
                 val xs = session.xs(); val ys = session.ys()
                 for (i in session.shots.indices) {
                     val b = bitmaps[session.shots[i].id] ?: continue
@@ -166,7 +178,8 @@ fun EditorScreen(session: Session, version: Int, changed: () -> Unit, onBack: ()
                         drawImage(
                             b.asImageBitmap(),
                             dstOffset = IntOffset(g.sx(xs[i]).roundToInt(), g.sy(ys[i]).roundToInt()),
-                            dstSize = IntSize((session.aspect * g.ppu).roundToInt(), g.ppu.roundToInt())
+                            dstSize = IntSize((session.aspect * g.ppu).roundToInt(), g.ppu.roundToInt()),
+                            colorFilter = filt(i)
                         )
                     }
                     if (i == selected) drawRect(
@@ -181,7 +194,8 @@ fun EditorScreen(session: Session, version: Int, changed: () -> Unit, onBack: ()
                             b.asImageBitmap(),
                             dstOffset = IntOffset(g.sx(xs[i]).roundToInt(), g.sy(ys[i]).roundToInt()),
                             dstSize = IntSize((session.aspect * g.ppu).roundToInt(), g.ppu.roundToInt()),
-                            alpha = if (i == moving) 0.55f else 1f
+                            alpha = if (i == moving) 0.55f else 1f,
+                            colorFilter = filt(i)
                         )
                     }
                 }
