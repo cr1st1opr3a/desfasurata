@@ -31,6 +31,16 @@ class Session(private val ctx: Context) {
     var direction: Int = 1
     /** Even out brightness between photos (editor + export). */
     var evenLight: Boolean = true
+    /** Optional crop: 4 corners (TL, TR, BR, BL) as x,y pairs in strip units. Outside becomes white on export. */
+    var crop: FloatArray? = null
+
+    /** Rectangle covering the band that every photo fills (no white steps at top/bottom). */
+    fun autoCrop(): FloatArray {
+        val ys = ys()
+        val l = xs()[0] + shots[0].cut; val r = visibleRange(shots.lastIndex).second
+        val t = ys.max(); val b = ys.min() + 1f
+        return floatArrayOf(l, t, r, t, r, b, l, b)
+    }
 
     fun fullFile(id: String) = File(dir, "full_$id.jpg")
     fun smallFile(id: String) = File(dir, "small_$id.jpg")
@@ -77,6 +87,7 @@ class Session(private val ctx: Context) {
 
     fun clear() {
         shots.clear()
+        crop = null
         dir.listFiles()?.forEach { it.delete() }
         save()
     }
@@ -103,7 +114,8 @@ class Session(private val ctx: Context) {
             })
         }
         File(dir, "session.json").writeText(
-            JSONObject().put("aspect", aspect.toDouble()).put("direction", direction).put("evenLight", evenLight).put("shots", arr).toString()
+            JSONObject().put("aspect", aspect.toDouble()).put("direction", direction).put("evenLight", evenLight)
+                .put("crop", crop?.let { c -> JSONArray().apply { c.forEach { put(it.toDouble()) } } } ?: JSONObject.NULL).put("shots", arr).toString()
         )
     }
 
@@ -116,6 +128,7 @@ class Session(private val ctx: Context) {
             aspect = o.optDouble("aspect", 0.75).toFloat()
             direction = o.optInt("direction", 1)
             evenLight = o.optBoolean("evenLight", true)
+            crop = o.optJSONArray("crop")?.let { a -> FloatArray(8) { a.getDouble(it).toFloat() } }
             val arr = o.getJSONArray("shots")
             for (k in 0 until arr.length()) {
                 val j = arr.getJSONObject(k)
