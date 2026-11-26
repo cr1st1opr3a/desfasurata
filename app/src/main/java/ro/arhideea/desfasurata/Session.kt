@@ -27,6 +27,8 @@ class Session(private val ctx: Context) {
     val dir: File = File(ctx.filesDir, "session").apply { mkdirs() }
     val shots = mutableListOf<Shot>()
     var aspect: Float = 0.75f
+    /** Walking direction along the street: 1 = to the right, -1 = to the left. Shots are always stored left-to-right. */
+    var direction: Int = 1
 
     fun fullFile(id: String) = File(dir, "full_$id.jpg")
     fun smallFile(id: String) = File(dir, "small_$id.jpg")
@@ -98,7 +100,9 @@ class Session(private val ctx: Context) {
                 put("dy", it.dy.toDouble()); put("cut", it.cut.toDouble()); put("score", it.score.toDouble())
             })
         }
-        File(dir, "session.json").writeText(JSONObject().put("aspect", aspect.toDouble()).put("shots", arr).toString())
+        File(dir, "session.json").writeText(
+            JSONObject().put("aspect", aspect.toDouble()).put("direction", direction).put("shots", arr).toString()
+        )
     }
 
     fun load() {
@@ -108,6 +112,7 @@ class Session(private val ctx: Context) {
         runCatching {
             val o = JSONObject(f.readText())
             aspect = o.optDouble("aspect", 0.75).toFloat()
+            direction = o.optInt("direction", 1)
             val arr = o.getJSONArray("shots")
             for (k in 0 until arr.length()) {
                 val j = arr.getJSONObject(k)

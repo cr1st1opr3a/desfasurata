@@ -132,8 +132,15 @@ private fun CameraContent(session: Session, version: Int, changed: () -> Unit, o
         onDispose { runCatching { future.get().unbindAll() } }
     }
 
-    // ghost = right part of the last photo
-    val last = session.shots.lastOrNull()
+    val dir = session.direction
+    // the photo just taken: rightmost when walking right, leftmost when walking left
+    val last = if (dir > 0) session.shots.lastOrNull() else session.shots.firstOrNull()
+    // the join it made with its neighbour (its own score when walking right, the neighbour's when walking left)
+    val lastScore = when {
+        session.shots.size < 2 -> null
+        dir > 0 -> session.shots.last().score
+        else -> session.shots[1].score
+    }
     val ghost: Bitmap? = remember(version, last?.id) { last?.let { session.loadSmall(it.id) } }
 
     Column(Modifier.fillMaxSize()) {
@@ -141,6 +148,14 @@ private fun CameraContent(session: Session, version: Int, changed: () -> Unit, o
         Row(Modifier.fillMaxWidth().padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
             TextButton(onClick = { if (session.shots.isNotEmpty()) confirmNew = true }) { Text("New strip") }
             Spacer(Modifier.weight(1f))
+            if (session.shots.isEmpty()) {
+                FilterChip(selected = dir < 0, onClick = { session.direction = -1; changed() }, label = { Text("← Left") })
+                Spacer(Modifier.width(6.dp))
+                FilterChip(selected = dir > 0, onClick = { session.direction = 1; changed() }, label = { Text("Right →") })
+            } else {
+                Text(if (dir > 0) "Walking right →" else "← Walking left", color = Color.White, fontSize = 14.sp)
+            }
+            Spacer(Modifier.width(10.dp))
             FilterChip(selected = ghostOn, onClick = { ghostOn = !ghostOn }, label = { Text("Ghost") })
         }
 
@@ -149,23 +164,30 @@ private fun CameraContent(session: Session, version: Int, changed: () -> Unit, o
             Box(Modifier.aspectRatio(3f / 4f).clipToBounds()) {
                 AndroidView(factory = { previewView }, modifier = Modifier.fillMaxSize())
                 if (ghostOn && ghost != null) {
-                    // show the right OVERLAP of the previous photo on the left OVERLAP of the viewfinder
-                    Box(Modifier.fillMaxHeight().fillMaxWidth(OVERLAP).clipToBounds()) {
+                    // walking right: right part of the previous photo on the left of the viewfinder; walking left: mirrored
+                    Box(
+                        Modifier.fillMaxHeight().fillMaxWidth(OVERLAP).clipToBounds()
+                            .align(if (dir > 0) Alignment.CenterStart else Alignment.CenterEnd)
+                    ) {
                         Image(
                             bitmap = ghost.asImageBitmap(),
                             contentDescription = null,
                             contentScale = ContentScale.FillHeight,
-                            alignment = Alignment.CenterEnd,
+                            alignment = if (dir > 0) Alignment.CenterEnd else Alignment.CenterStart,
                             alpha = 0.5f,
                             modifier = Modifier.fillMaxSize()
                         )
                     }
-                    Box(
-                        Modifier.fillMaxHeight().width(2.dp).align(Alignment.CenterStart)
-                            .padding(start = 0.dp).background(Color.Transparent)
-                    )
                 }
-                LevelOverlay(roll)
+                LevelOverlay(roll, dir)
+                // direction hint
+                Text(
+                    if (session.shots.isEmpty()) (if (dir > 0) "First photo · then walk right →" else "First photo · then walk left ←")
+                    else (if (dir > 0) "Step right → until the ghost lines up" else "← Step left until the ghost lines up"),
+                    color = Color.White, fontSize = 15.sp,
+                    modifier = Modifier.align(Alignment.BottomCenter).padding(10.dp)
+                        .background(Color.Black.copy(alpha = 0.55f)).padding(horizontal = 10.dp, vertical = 4.dp)
+                )
                 if (busy) CircularProgressIndicator(Modifier.align(Alignment.Center))
             }
         }
@@ -178,9 +200,8 @@ private fun CameraContent(session: Session, version: Int, changed: () -> Unit, o
         ) {
             Column(Modifier.width(90.dp)) {
                 Text("${session.shots.size} photos", color = Color.White, fontSize = 14.sp)
-                last?.let {
-                    val q = if (session.shots.size > 1) (if (it.score > 0.5f) "aligned" else "check join") else ""
-                    Text(q, color = if (it.score > 0.5f) Color(0xFF7CD67C) else Color(0xFFFFB74D), fontSize = 12.sp)
+                lastScore?.let {
+                    Text(if (it > 0.5f) "aligned" else "check join", color = if (it > 0.5f) Color(0xFF7CD67C) else Color(0xFFFFB74D), fontSize = 12.sp)
                 }
             }
             Box(
@@ -230,28 +251,42 @@ private fun addShot(session: Session, image: ImageProxy, roll: Float) {
     session.aspect = full.width.toFloat() / full.height
 
     val shot = Shot(id, roll, 0f, 0f, 0f, 1f)
-    val prev = session.shots.lastOrNull()
-    if (prev != null) {
-        val prevSmall = session.loadSmall(prev.id)
-        if (prevSmall != null) {
-            val m = ImageOps.align(prevSmall, small)
-            if (m.score > 0.35f && m.dx > 0.05f && m.dx < session.aspect) {
-                shot.dx = m.dx; shot.dy = m.dy; shot.score = m.score
-            } else {
-                // fall back to where the ghost suggested the photo should be
-                shot.dx = session.aspect * (1f - OVERLAP); shot.dy = 0f; shot.score = m.score
-            }
-            prevSmall.recycle()
+    if (session.shots.isEmpty()) {
+        session.shots += shot
+    } else if (session.direction > 0) {
+        // new photo goes to the right of the last one
+        val prev = session.shots.last()
+        session.loadSmall(prev.id)?.let { prevSmall ->
+            place(session, left = prevSmall, right = small, rightShot = shot); prevSmall.recycle()
         }
-        shot.cut = (session.aspect - shot.dx).coerceAtLeast(0f) / 2f
+        session.shots += shot
+    } else {
+        // walking left: new photo goes to the left of the first one, which gets re-placed relative to it
+        val first = session.shots.first()
+        session.loadSmall(first.id)?.let { firstSmall ->
+            place(session, left = small, right = firstSmall, rightShot = first); firstSmall.recycle()
+        }
+        session.shots.add(0, shot)
     }
-    session.shots += shot
     session.clampCuts()
     if (full !== straight) straight.recycle()
 }
 
+/** Places [rightShot] relative to the photo on its left. */
+private fun place(session: Session, left: Bitmap, right: Bitmap, rightShot: Shot) {
+    val m = ImageOps.align(left, right)
+    if (m.score > 0.35f && m.dx > 0.05f && m.dx < session.aspect) {
+        rightShot.dx = m.dx; rightShot.dy = m.dy
+    } else {
+        // fall back to where the ghost suggested the photo should be
+        rightShot.dx = session.aspect * (1f - OVERLAP); rightShot.dy = 0f
+    }
+    rightShot.score = m.score
+    rightShot.cut = (session.aspect - rightShot.dx).coerceAtLeast(0f) / 2f
+}
+
 @Composable
-private fun LevelOverlay(roll: Float) {
+private fun LevelOverlay(roll: Float, dir: Int) {
     val ok = abs(roll) < 0.7f
     Canvas(Modifier.fillMaxSize()) {
         val c = Offset(size.width / 2, size.height / 2)
@@ -263,7 +298,8 @@ private fun LevelOverlay(roll: Float) {
             drawLine(if (ok) Color(0xFF7CD67C) else Color(0xFFFFB74D), Offset(c.x - size.width * 0.3f, c.y), Offset(c.x + size.width * 0.3f, c.y), 4f)
         }
         // vertical guide for the seam area
-        drawLine(Color.White.copy(alpha = 0.35f), Offset(size.width * OVERLAP, 0f), Offset(size.width * OVERLAP, size.height), 2f)
+        val gx = if (dir > 0) size.width * OVERLAP else size.width * (1f - OVERLAP)
+        drawLine(Color.White.copy(alpha = 0.35f), Offset(gx, 0f), Offset(gx, size.height), 2f)
     }
 }
 
