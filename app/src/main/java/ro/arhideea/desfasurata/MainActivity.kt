@@ -21,7 +21,7 @@ class MainActivity : ComponentActivity() {
                 var screen by remember { mutableStateOf("camera") }
                 // bumped whenever the session changes, so screens recompose
                 var version by remember { mutableIntStateOf(0) }
-                val changed = { session.save(); version++ }
+                val changed: () -> Unit = { session.save(); version++ }
                 when (screen) {
                     "camera" -> CameraScreen(session, version, changed, onEdit = { screen = "editor" })
                     else -> {
