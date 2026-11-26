@@ -68,6 +68,7 @@ fun EditorScreen(session: Session, version: Int, changed: () -> Unit, onBack: ()
     var zoom by remember { mutableFloatStateOf(1f) }       // multiplier on "fit height"
     var exporting by remember { mutableStateOf(false) }
     var local by remember { mutableIntStateOf(0) }         // local redraw counter
+    var moving by remember { mutableIntStateOf(-1) }       // photo being dragged (shown see-through)
 
     Column(Modifier.fillMaxSize().background(Color(0xFF111111)).systemBarsPadding()) {
         Row(Modifier.fillMaxWidth().padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -97,7 +98,7 @@ fun EditorScreen(session: Session, version: Int, changed: () -> Unit, onBack: ()
         }
 
         Text(
-            "Drag the yellow handles to move a join onto a fence or gap. Tap a photo to nudge it.",
+            "Tap a photo, then drag it to line it up with its neighbour (it turns see-through). Drag the yellow handles to move a join onto a fence or gap.",
             color = Color.LightGray, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 12.dp)
         )
 
@@ -115,26 +116,42 @@ fun EditorScreen(session: Session, version: Int, changed: () -> Unit, onBack: ()
                             selected = g.photoAt(p.x)
                         }
                     }
-                    .pointerInput(session.shots.size, zoom) {
+                    .pointerInput(session.shots.size, zoom, selected) {
                         awaitEachGesture {
                             val down = awaitFirstDown()
                             val g = Geo(session, size.height.toFloat(), zoom, pan)
                             val seam = g.seamNear(down.position, handleR * 2.2f)
+                            val photo = if (seam < 0 && selected >= 1 && g.photoAt(down.position.x) == selected) selected else -1
                             var dragged = false
                             while (true) {
                                 val ev = awaitPointerEvent()
                                 val ch = ev.changes.firstOrNull() ?: break
                                 if (!ch.pressed) break
                                 val d = ch.positionChange()
-                                if (abs(d.x) > 0f) dragged = true
-                                if (seam >= 0) {
-                                    session.shots[seam].cut += d.x / g.ppu
-                                    session.clampCuts()
-                                } else pan += d.x
+                                if (abs(d.x) + abs(d.y) > 0f) dragged = true
+                                when {
+                                    seam >= 0 -> { session.shots[seam].cut += d.x / g.ppu; session.clampCuts() }
+                                    photo >= 1 && dragged -> {
+                                        moving = photo
+                                        val s = session.shots[photo]
+                                        s.dx += d.x / g.ppu; s.dy += d.y / g.ppu
+                                        s.score = 1f // placed by hand
+                                        session.clampCuts()
+                                    }
+                                    else -> pan += d.x
+                                }
                                 if (dragged) ch.consume()
                                 local++
                             }
-                            if (seam >= 0 && dragged) changed()
+                            if (moving >= 0) {
+                                // after moving, put the join back in the middle of the overlap
+                                val s = session.shots[moving]
+                                s.cut = (session.aspect - s.dx).coerceAtLeast(0f) / 2f
+                                session.clampCuts()
+                            }
+                            moving = -1
+                            local++
+                            if (dragged && (seam >= 0 || photo >= 1)) changed()
                         }
                     }
             ) {
@@ -155,6 +172,18 @@ fun EditorScreen(session: Session, version: Int, changed: () -> Unit, onBack: ()
                     if (i == selected) drawRect(
                         Color(0xFF4FC3F7), Offset(l, g.sy(ys[i])), Size(r - l, g.ppu), style = Stroke(4f)
                     )
+                }
+                // while dragging a photo: show it whole and see-through over its full left neighbour
+                if (moving >= 1) {
+                    for (i in listOf(moving - 1, moving)) {
+                        val b = bitmaps[session.shots[i].id] ?: continue
+                        drawImage(
+                            b.asImageBitmap(),
+                            dstOffset = IntOffset(g.sx(xs[i]).roundToInt(), g.sy(ys[i]).roundToInt()),
+                            dstSize = IntSize((session.aspect * g.ppu).roundToInt(), g.ppu.roundToInt()),
+                            alpha = if (i == moving) 0.55f else 1f
+                        )
+                    }
                 }
                 // seam handles
                 for (i in 1 until session.shots.size) {
