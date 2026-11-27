@@ -31,10 +31,11 @@ object Export {
             top = (0..3).minOf { crop[2 * it + 1] }; bottom = (0..3).maxOf { crop[2 * it + 1] }
         } else {
             left = xs[0] + shots[0].cut; right = session.visibleRange(shots.lastIndex).second
-            top = ys.min(); bottom = ys.max() + 1f
+            top = session.top(); bottom = session.bottom()
         }
         val wU = right - left; val hU = bottom - top
-        var ppu = ImageOps.FULL_HEIGHT.toFloat()
+        // resolution of the stored full photos (pixels per unit)
+        var ppu = ImageOps.FULL_SIDE / shots.maxOf { maxOf(it.w, it.h) }
         val px = wU * hU * ppu * ppu
         if (px > MAX_PIXELS) ppu *= sqrt(MAX_PIXELS / px)
 
@@ -48,9 +49,10 @@ object Export {
         val sx = { u: Float -> (u - left) * ppu }
         val sy = { u: Float -> (u - top) * ppu }
         Render.strip(c, session, gains, ppu, sx, sy, bitmapFor = { i ->
+            val native = ImageOps.FULL_SIDE / maxOf(shots[i].w, shots[i].h)
             val opts = BitmapFactory.Options().apply {
                 inSampleSize = 1
-                while (ImageOps.FULL_HEIGHT / (inSampleSize * 2) >= ppu) inSampleSize *= 2
+                while (native / (inSampleSize * 2) >= ppu) inSampleSize *= 2
             }
             BitmapFactory.decodeFile(session.fullFile(shots[i].id).path, opts)
         }, recycleAfter = true)

@@ -65,7 +65,8 @@ fun EditorScreen(session: Session, version: Int, changed: () -> Unit, onBack: ()
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
-    val bitmaps: Map<String, Bitmap> = remember(session.shots.map { it.id }) {
+    var reload by remember { mutableIntStateOf(0) }       // bumped after photos are re-rectified
+    val bitmaps: Map<String, Bitmap> = remember(session.shots.map { it.id }, reload) {
         session.shots.mapNotNull { s -> session.loadSmall(s.id)?.let { s.id to it } }.toMap()
     }
     var selected by remember { mutableIntStateOf(-1) }
@@ -75,6 +76,10 @@ fun EditorScreen(session: Session, version: Int, changed: () -> Unit, onBack: ()
     var local by remember { mutableIntStateOf(0) }         // local redraw counter
     var moving by remember { mutableIntStateOf(-1) }       // photo being dragged (shown see-through)
     var cropMode by remember { mutableStateOf(false) }
+    var lineMode by remember { mutableStateOf(false) }
+    val line = remember { FloatArray(4) }                  // facade line x1,y1,x2,y2 in strip units
+    val center = remember { FloatArray(1) }                // strip x at the middle of the screen (not a state)
+    var working by remember { mutableStateOf<String?>(null) }
 
     Column(Modifier.fillMaxSize().background(Color(0xFF111111)).systemBarsPadding()) {
         Row(Modifier.fillMaxWidth().padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -108,14 +113,31 @@ fun EditorScreen(session: Session, version: Int, changed: () -> Unit, onBack: ()
         ) {
             FilterChip(selected = session.evenLight, onClick = { session.evenLight = !session.evenLight; changed() },
                 label = { Text("Even light") })
+            if (session.rectifiable()) FilterChip(selected = lineMode, onClick = {
+                lineMode = !lineMode
+                if (lineMode) {
+                    cropMode = false; selected = -1
+                    // start with a horizontal line across the photo in the middle of the screen
+                    val i = session.shots.indices.firstOrNull { k ->
+                        val (l, r) = session.visibleRange(k); val c = center[0]
+                        c >= l && c < r
+                    } ?: 0
+                    val (l, r) = session.visibleRange(i)
+                    val y = session.ys()[i] + session.shots[i].h * 0.35f
+                    line[0] = l + (r - l) * 0.15f; line[1] = y; line[2] = r - (r - l) * 0.15f; line[3] = y
+                    local++
+                }
+            }, label = { Text("Facade line") })
             FilterChip(selected = cropMode, onClick = {
                 cropMode = !cropMode
+                if (cropMode) lineMode = false
                 if (cropMode) { selected = -1; if (session.crop == null && session.shots.isNotEmpty()) { session.crop = session.autoCrop(); changed() } }
             }, label = { Text(if (session.crop != null) "Crop ✓" else "Crop") })
         }
 
         Text(
-            if (cropMode) "Drag the 4 corners. Top and bottom can slope with the street. Outside the shape becomes white."
+            if (lineMode) "Drag the two ends onto a horizontal edge of a facade (eave, sill, top of a fence), then tap Apply: all photos are straightened to that facade."
+            else if (cropMode) "Drag the 4 corners. Top and bottom can slope with the street. Outside the shape becomes white."
             else "Tap a photo to select it (blue frame), then drag it to line it up — it turns see-through. Drag the yellow handles to move a join onto a fence or gap.",
             color = Color.LightGray, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
         )
@@ -130,15 +152,17 @@ fun EditorScreen(session: Session, version: Int, changed: () -> Unit, onBack: ()
 
             Canvas(
                 Modifier.fillMaxSize()
-                    .pointerInput(session.shots.size, zoom, cropMode) {
+                    .pointerInput(session.shots.size, zoom, cropMode, lineMode) {
                         val slop = viewConfiguration.touchSlop
                         awaitEachGesture {
                             val down = awaitFirstDown()
                             val g = Geo(session, size.height.toFloat(), zoom, pan)
                             val corner = if (cropMode) g.cornerNear(down.position, handleR * 2.5f) else -1
-                            val seam = if (!cropMode) g.seamNear(down.position, handleR * 2.2f) else -1
+                            val end = if (lineMode) g.endNear(line, down.position, handleR * 2.5f) else -1
+                            val tool = cropMode || lineMode
+                            val seam = if (!tool) g.seamNear(down.position, handleR * 2.2f) else -1
                             val under = g.photoAt(down.position.x)
-                            val photo = if (!cropMode && seam < 0 && under >= 1 && under == selected) under else -1
+                            val photo = if (!tool && seam < 0 && under >= 1 && under == selected) under else -1
                             var travel = Offset.Zero
                             var dragging = false
                             while (true) {
@@ -150,6 +174,7 @@ fun EditorScreen(session: Session, version: Int, changed: () -> Unit, onBack: ()
                                 if (!dragging && travel.getDistance() > slop) dragging = true
                                 if (!dragging) continue
                                 when {
+                                    end >= 0 -> { line[2 * end] += d.x / g.ppu; line[2 * end + 1] += d.y / g.ppu }
                                     corner >= 0 -> session.crop?.let {
                                         it[2 * corner] += d.x / g.ppu; it[2 * corner + 1] += d.y / g.ppu
                                     }
@@ -166,12 +191,12 @@ fun EditorScreen(session: Session, version: Int, changed: () -> Unit, onBack: ()
                                 ch.consume()
                                 local++
                             }
-                            if (!dragging && !cropMode) {
+                            if (!dragging && !tool) {
                                 selected = if (seam >= 0) seam else if (under == selected) -1 else under
                             }
                             if (moving >= 0) {
                                 val s = session.shots[moving]
-                                s.cut = (session.aspect - s.dx).coerceAtLeast(0f) / 2f
+                                s.cut = session.defaultCut(moving)
                                 session.clampCuts()
                             }
                             moving = -1
@@ -182,6 +207,7 @@ fun EditorScreen(session: Session, version: Int, changed: () -> Unit, onBack: ()
             ) {
                 if (tick < 0) return@Canvas
                 val g = Geo(session, size.height, zoom, pan)
+                center[0] = g.ux(size.width / 2)
                 val xs = session.xs(); val ys = session.ys()
                 val bmpFor = { i: Int -> bitmaps[session.shots[i].id] }
                 drawIntoCanvas { cv ->
@@ -191,7 +217,7 @@ fun EditorScreen(session: Session, version: Int, changed: () -> Unit, onBack: ()
                     if (moving >= 1) {
                         for (i in listOf(moving - 1, moving)) {
                             val b = bmpFor(i) ?: continue
-                            val dst = RectF(g.sx(xs[i]), g.sy(ys[i]), g.sx(xs[i] + session.aspect), g.sy(ys[i] + 1f))
+                            val dst = RectF(g.sx(xs[i]), g.sy(ys[i]), g.sx(xs[i] + session.shots[i].w), g.sy(ys[i] + session.shots[i].h))
                             Render.piece(nc, b, Rect(0, 0, b.width, b.height), dst, gains?.getOrNull(i), 0f,
                                 alpha = if (i == moving) 140 else 255)
                         }
@@ -199,13 +225,18 @@ fun EditorScreen(session: Session, version: Int, changed: () -> Unit, onBack: ()
                 }
                 if (selected in session.shots.indices && !cropMode) {
                     val (vl, vr) = session.visibleRange(selected)
-                    drawRect(Color(0xFF4FC3F7), Offset(g.sx(vl), g.sy(ys[selected])), Size(g.sx(vr) - g.sx(vl), g.ppu), style = Stroke(4f))
+                    drawRect(Color(0xFF4FC3F7), Offset(g.sx(vl), g.sy(ys[selected])), Size(g.sx(vr) - g.sx(vl), session.shots[selected].h * g.ppu), style = Stroke(4f))
                 }
                 if (!cropMode) for (i in 1 until session.shots.size) {
                     val x = g.sx(xs[i] + session.shots[i].cut)
                     val weak = session.shots[i].score < 0.5f
                     drawLine(Color(0xFFFFEB3B).copy(alpha = 0.7f), Offset(x, 0f), Offset(x, size.height), 2f)
                     drawCircle(if (weak) Color(0xFFFF7043) else Color(0xFFFFEB3B), handleR, Offset(x, size.height - handleR * 2))
+                }
+                if (lineMode) {
+                    val a = Offset(g.sx(line[0]), g.sy(line[1])); val b = Offset(g.sx(line[2]), g.sy(line[3]))
+                    drawLine(Color(0xFFFF4081), a, b, 5f)
+                    for (p in listOf(a, b)) { drawCircle(Color(0xFFFF4081), handleR, p); drawCircle(Color.White, handleR * 0.4f, p) }
                 }
                 session.crop?.let { crop ->
                     val quad = Render.cropPath(crop, g::sx, g::sy)
@@ -225,10 +256,35 @@ fun EditorScreen(session: Session, version: Int, changed: () -> Unit, onBack: ()
                     }
                 }
             }
-            if (exporting) CircularProgressIndicator(Modifier.align(Alignment.Center))
+            if (exporting || working != null) Column(Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally) {
+                CircularProgressIndicator()
+                working?.let { Text(it, color = Color.White, fontSize = 13.sp, modifier = Modifier.background(Color.Black.copy(alpha = 0.6f)).padding(6.dp)) }
+            }
         }
 
         when {
+            lineMode -> Row(Modifier.fillMaxWidth().padding(8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally)) {
+                OutlinedButton(onClick = { lineMode = false }) { Text("Cancel") }
+                Button(enabled = working == null, onClick = {
+                    val xs = session.xs(); val ys = session.ys()
+                    val mid = (line[0] + line[2]) / 2
+                    val i = session.shots.indices.firstOrNull { k -> val (l, r) = session.visibleRange(k); mid >= l && mid < r } ?: 0
+                    val sh = session.shots[i]
+                    // ends in the virtual (normalised) view of photo i
+                    val x1 = line[0] - xs[i] + sh.left; val y1 = line[1] - ys[i] + sh.top
+                    val x2 = line[2] - xs[i] + sh.left; val y2 = line[3] - ys[i] + sh.top
+                    val newHeading = Rectify.headingFromLine(session.heading, x1, y1, x2, y2)
+                    working = "Straightening…"
+                    scope.launch {
+                        runCatching {
+                            withContext(Dispatchers.Default) {
+                                Pipeline.reheading(session, newHeading) { k, n -> working = "Straightening ${k + 1}/$n…" }
+                            }
+                        }.onFailure { Toast.makeText(ctx, "Failed: ${it.message}", Toast.LENGTH_LONG).show() }
+                        working = null; lineMode = false; reload++; changed()
+                    }
+                }) { Text("Apply") }
+            }
             cropMode -> Row(Modifier.fillMaxWidth().padding(8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally)) {
                 OutlinedButton(onClick = { session.crop = session.autoCrop(); changed() }) { Text("Straight band") }
                 OutlinedButton(onClick = { session.crop = null; cropMode = false; changed() }) { Text("Remove crop") }
@@ -269,7 +325,7 @@ private class Geo(val s: Session, viewH: Float, zoom: Float, val pan: Float) {
 
     init {
         // fit the strip to the view height, with a small margin
-        val t = ys.min(); val b = ys.max() + 1f
+        val t = s.top(); val b = s.bottom()
         val margin = (b - t) * 0.04f
         top = t - margin
         ppu = viewH / (b - t + 2 * margin) * zoom
@@ -294,6 +350,15 @@ private class Geo(val s: Session, viewH: Float, zoom: Float, val pan: Float) {
         for (i in 1 until s.shots.size) {
             val d = abs(sx(xs[i] + s.shots[i].cut) - p.x)
             if (d < bd) { bd = d; best = i }
+        }
+        return best
+    }
+
+    fun endNear(line: FloatArray, p: Offset, tol: Float): Int {
+        var best = -1; var bd = tol
+        for (k in 0..1) {
+            val d = hypot(sx(line[2 * k]) - p.x, sy(line[2 * k + 1]) - p.y)
+            if (d < bd) { bd = d; best = k }
         }
         return best
     }

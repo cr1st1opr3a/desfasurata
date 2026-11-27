@@ -1,18 +1,15 @@
 package ro.arhideea.desfasurata
 
 import android.Manifest
-import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
-import android.hardware.Sensor
-import android.hardware.SensorEvent
-import android.hardware.SensorEventListener
-import android.hardware.SensorManager
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CaptureRequest
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import android.hardware.camera2.CaptureRequest
 import androidx.camera.camera2.interop.Camera2CameraControl
+import androidx.camera.camera2.interop.Camera2CameraInfo
 import androidx.camera.camera2.interop.CaptureRequestOptions
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.Camera
@@ -26,7 +23,6 @@ import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -37,7 +33,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -67,23 +62,25 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.drawscope.rotate
-import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.util.UUID
 import kotlin.math.abs
-import kotlin.math.atan2
+import kotlin.math.roundToInt
 
-/** Portion of the previous photo shown as a ghost on the left of the viewfinder. */
-private const val OVERLAP = 0.40f
+private const val OVERLAP = Pipeline.OVERLAP
 
 @Composable
 fun CameraScreen(session: Session, version: Int, changed: () -> Unit, onEdit: () -> Unit) {
@@ -118,16 +115,46 @@ private fun setLock(camera: Camera?, locked: Boolean) {
     }
 }
 
+@androidx.annotation.OptIn(ExperimentalCamera2Interop::class)
+private fun lensOf(camera: Camera): Pipeline.Lens? = runCatching {
+    val info = Camera2CameraInfo.from(camera.cameraInfo)
+    val f = info.getCameraCharacteristic(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull()
+    val s = info.getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
+    if (f != null && s != null && f > 0f) Pipeline.Lens(f, maxOf(s.width, s.height)) else null
+}.getOrNull()
+
+/** Live phone orientation, sampled for the UI. */
+private class Live(val roll: Float, val headingDev: Float?)
+
 @Composable
 private fun CameraContent(session: Session, version: Int, changed: () -> Unit, onEdit: () -> Unit) {
     val ctx = LocalContext.current
     val lifecycle = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
-    val roll by rememberRoll(ctx)
     var busy by remember { mutableStateOf(false) }
     var ghostOn by remember { mutableStateOf(true) }
     var confirmNew by remember { mutableStateOf(false) }
     var camera by remember { mutableStateOf<Camera?>(null) }
+    var live by remember { mutableStateOf(Live(0f, null)) }
+    var smoothRoll by remember { mutableFloatStateOf(0f) }
+
+    // sample the orientation for the UI
+    LaunchedEffect(Unit) {
+        while (true) {
+            val m = Orientation.rot
+            val r = Orientation.screenRoll(m)
+            var d = r - smoothRoll; if (d > 180) d -= 360; if (d < -180) d += 360
+            smoothRoll += d * 0.3f
+            if (smoothRoll > 180) smoothRoll -= 360; if (smoothRoll < -180) smoothRoll += 360
+            val dev = if (session.heading.isNaN()) null else {
+                // > 0: the camera points left of the street-front direction
+                var x = Math.toDegrees((Orientation.heading(m) - session.heading).toDouble()).toFloat()
+                while (x > 180) x -= 360; while (x < -180) x += 360; x
+            }
+            live = Live(smoothRoll, dev)
+            delay(50)
+        }
+    }
     // same exposure and colour for the whole strip: lock after the first photo
     LaunchedEffect(camera, session.shots.isEmpty()) { setLock(camera, session.shots.isNotEmpty()) }
 
@@ -155,16 +182,17 @@ private fun CameraContent(session: Session, version: Int, changed: () -> Unit, o
     val dir = session.direction
     // the photo just taken: rightmost when walking right, leftmost when walking left
     val last = if (dir > 0) session.shots.lastOrNull() else session.shots.firstOrNull()
-    // the join it made with its neighbour (its own score when walking right, the neighbour's when walking left)
     val lastScore = when {
         session.shots.size < 2 -> null
         dir > 0 -> session.shots.last().score
         else -> session.shots[1].score
     }
-    val ghost: Bitmap? = remember(version, last?.id) { last?.let { session.loadSmall(it.id) } }
+    val ghost: Bitmap? = remember(version, last?.id) { last?.let { session.loadGhost(it.id) } }
+    val (quarter, tilt) = Orientation.quarter(live.roll)
+    val level = abs(tilt) < 0.7f
+    val parallel = live.headingDev?.let { abs(it) < 3f } ?: true
 
     Column(Modifier.fillMaxSize()) {
-        // top bar
         Row(Modifier.fillMaxWidth().padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
             TextButton(onClick = { if (session.shots.isNotEmpty()) confirmNew = true }) { Text("New strip") }
             Spacer(Modifier.weight(1f))
@@ -179,46 +207,41 @@ private fun CameraContent(session: Session, version: Int, changed: () -> Unit, o
             FilterChip(selected = ghostOn, onClick = { ghostOn = !ghostOn }, label = { Text("Ghost") })
         }
 
-        // viewfinder, 3:4 portrait like the photos
         BoxWithConstraints(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
             Box(Modifier.aspectRatio(3f / 4f).clipToBounds()) {
                 AndroidView(factory = { previewView }, modifier = Modifier.fillMaxSize())
-                if (ghostOn && ghost != null) {
-                    // walking right: right part of the previous photo on the left of the viewfinder; walking left: mirrored
-                    Box(
-                        Modifier.fillMaxHeight().fillMaxWidth(OVERLAP).clipToBounds()
-                            .align(if (dir > 0) Alignment.CenterStart else Alignment.CenterEnd)
-                    ) {
-                        Image(
-                            bitmap = ghost.asImageBitmap(),
-                            contentDescription = null,
-                            contentScale = ContentScale.FillHeight,
-                            alignment = if (dir > 0) Alignment.CenterEnd else Alignment.CenterStart,
-                            alpha = 0.5f,
-                            modifier = Modifier.fillMaxSize()
+                GhostAndGuides(ghost.takeIf { ghostOn }, live.roll, level, dir)
+                // hints, turned to read the right way up in landscape
+                Column(
+                    Modifier.align(Alignment.Center).graphicsLayer { rotationZ = -quarter.toFloat() },
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Spacer(Modifier.height(120.dp))
+                    live.headingDev?.let { dev ->
+                        Text(
+                            if (parallel) "Parallel to the street front ✓"
+                            else if (dev > 0) "Turn right ${dev.roundToInt()}° ↻" else "Turn left ${(-dev).roundToInt()}° ↺",
+                            color = if (parallel) Color(0xFF7CD67C) else Color(0xFFFFB74D), fontSize = 15.sp,
+                            modifier = Modifier.background(Color.Black.copy(alpha = 0.55f)).padding(horizontal = 10.dp, vertical = 3.dp)
                         )
                     }
+                    Text(
+                        if (session.shots.isEmpty()) (if (dir > 0) "Face the street front · then walk right →" else "Face the street front · then walk left ←")
+                        else (if (dir > 0) "Step right → until the ghost lines up" else "← Step left until the ghost lines up"),
+                        color = Color.White, fontSize = 14.sp,
+                        modifier = Modifier.padding(top = 4.dp).background(Color.Black.copy(alpha = 0.55f)).padding(horizontal = 10.dp, vertical = 3.dp)
+                    )
                 }
-                LevelOverlay(roll, dir)
-                // direction hint
-                Text(
-                    if (session.shots.isEmpty()) (if (dir > 0) "First photo · then walk right →" else "First photo · then walk left ←")
-                    else (if (dir > 0) "Step right → until the ghost lines up" else "← Step left until the ghost lines up"),
-                    color = Color.White, fontSize = 15.sp,
-                    modifier = Modifier.align(Alignment.BottomCenter).padding(10.dp)
-                        .background(Color.Black.copy(alpha = 0.55f)).padding(horizontal = 10.dp, vertical = 4.dp)
-                )
                 if (busy) CircularProgressIndicator(Modifier.align(Alignment.Center))
             }
         }
 
-        // bottom bar
         Row(
             Modifier.fillMaxWidth().height(110.dp).padding(horizontal = 20.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Column(Modifier.width(90.dp)) {
+            Column(Modifier.width(100.dp)) {
                 Text("${session.shots.size} photos", color = Color.White, fontSize = 14.sp)
                 if (session.shots.isNotEmpty()) Text("exposure locked", color = Color.LightGray, fontSize = 11.sp)
                 lastScore?.let {
@@ -227,15 +250,22 @@ private fun CameraContent(session: Session, version: Int, changed: () -> Unit, o
             }
             Box(
                 Modifier.size(76.dp).border(4.dp, Color.White, CircleShape).padding(8.dp)
-                    .background(if (abs(roll) < 0.7f) Color.White else Color.Gray, CircleShape)
+                    .background(if (level && parallel) Color.White else Color.Gray, CircleShape)
                     .clickable(enabled = !busy) {
                         busy = true
-                        val rollAtShot = roll
+                        val rotAtShot = Orientation.rot.copyOf()
+                        val lens = camera?.let { lensOf(it) }
                         capture.takePicture(ContextCompat.getMainExecutor(ctx), object : ImageCapture.OnImageCapturedCallback() {
                             override fun onCaptureSuccess(image: ImageProxy) {
                                 scope.launch {
-                                    runCatching { withContext(Dispatchers.Default) { addShot(session, image, rollAtShot) } }
-                                        .onFailure { Toast.makeText(ctx, "Error: ${it.message}", Toast.LENGTH_LONG).show() }
+                                    runCatching {
+                                        withContext(Dispatchers.Default) {
+                                            val rotation = image.imageInfo.rotationDegrees
+                                            val bmp = image.toBitmap()
+                                            image.close()
+                                            Pipeline.addShot(session, bmp, rotation, rotAtShot, lens)
+                                        }
+                                    }.onFailure { Toast.makeText(ctx, "Error: ${it.message}", Toast.LENGTH_LONG).show() }
                                     changed(); busy = false
                                 }
                             }
@@ -246,7 +276,7 @@ private fun CameraContent(session: Session, version: Int, changed: () -> Unit, o
                         })
                     }
             )
-            Button(onClick = onEdit, enabled = session.shots.size >= 1 && !busy, modifier = Modifier.width(90.dp)) { Text("Stitch") }
+            Button(onClick = onEdit, enabled = session.shots.isNotEmpty() && !busy, modifier = Modifier.width(100.dp)) { Text("Stitch") }
         }
     }
 
@@ -259,87 +289,48 @@ private fun CameraContent(session: Session, version: Int, changed: () -> Unit, o
     )
 }
 
-private fun addShot(session: Session, image: ImageProxy, roll: Float) {
-    val rotation = image.imageInfo.rotationDegrees
-    val raw = image.toBitmap()
-    image.close()
-    val straight = ImageOps.straighten(raw, rotation, roll)
-    val full = ImageOps.scaleToHeight(straight, ImageOps.FULL_HEIGHT)
-    val small = ImageOps.scaleToHeight(full, ImageOps.SMALL_HEIGHT)
-    val id = UUID.randomUUID().toString().take(8)
-    ImageOps.saveJpeg(full, session.fullFile(id))
-    ImageOps.saveJpeg(small, session.smallFile(id), 88)
-    session.aspect = full.width.toFloat() / full.height
-
-    val shot = Shot(id, roll, 0f, 0f, 0f, 1f)
-    if (session.shots.isEmpty()) {
-        session.shots += shot
-    } else if (session.direction > 0) {
-        // new photo goes to the right of the last one
-        val prev = session.shots.last()
-        session.loadSmall(prev.id)?.let { prevSmall ->
-            place(session, left = prevSmall, right = small, rightShot = shot); prevSmall.recycle()
-        }
-        session.shots += shot
-    } else {
-        // walking left: new photo goes to the left of the first one, which gets re-placed relative to it
-        val first = session.shots.first()
-        session.loadSmall(first.id)?.let { firstSmall ->
-            place(session, left = small, right = firstSmall, rightShot = first); firstSmall.recycle()
-        }
-        session.shots.add(0, shot)
-    }
-    session.clampCuts()
-    if (full !== straight) straight.recycle()
-}
-
-/** Places [rightShot] relative to the photo on its left. */
-private fun place(session: Session, left: Bitmap, right: Bitmap, rightShot: Shot) {
-    val m = ImageOps.align(left, right)
-    if (m.score > 0.35f && m.dx > 0.05f && m.dx < session.aspect) {
-        rightShot.dx = m.dx; rightShot.dy = m.dy
-    } else {
-        // fall back to where the ghost suggested the photo should be
-        rightShot.dx = session.aspect * (1f - OVERLAP); rightShot.dy = 0f
-    }
-    rightShot.score = m.score
-    rightShot.cut = (session.aspect - rightShot.dx).coerceAtLeast(0f) / 2f
-}
-
+/**
+ * Ghost of the previous photo and the level line, oriented to how the phone is held
+ * (portrait or landscape): the overlap band sits on the side of the street you came from.
+ */
 @Composable
-private fun LevelOverlay(roll: Float, dir: Int) {
-    val ok = abs(roll) < 0.7f
+private fun GhostAndGuides(ghost: Bitmap?, roll: Float, level: Boolean, dir: Int) {
+    val img = remember(ghost) { ghost?.asImageBitmap() }
     Canvas(Modifier.fillMaxSize()) {
-        val c = Offset(size.width / 2, size.height / 2)
-        // fixed reference marks
-        drawLine(Color.White.copy(alpha = 0.6f), Offset(c.x - 30, c.y), Offset(c.x - 10, c.y), 3f)
-        drawLine(Color.White.copy(alpha = 0.6f), Offset(c.x + 10, c.y), Offset(c.x + 30, c.y), 3f)
-        // horizon that tilts with the phone
-        rotate(-roll, c) {
-            drawLine(if (ok) Color(0xFF7CD67C) else Color(0xFFFFB74D), Offset(c.x - size.width * 0.3f, c.y), Offset(c.x + size.width * 0.3f, c.y), 4f)
+        // direction of "street right" on the screen, snapped to an axis
+        val (q, _) = Orientation.quarter(roll)
+        val (ax, ay) = when (q) { 0 -> 1 to 0; 90 -> 0 to -1; -90 -> 0 to 1; else -> -1 to 0 }
+        val horizontal = ax != 0
+        val extent = if (horizontal) size.width else size.height
+        val sign = if (horizontal) ax else ay
+        // band where the previous photo overlaps: on the side we came from
+        val side = -dir * sign  // -1 = left/top of the screen, +1 = right/bottom
+        val band = extent * OVERLAP
+        val cl: Float; val ct: Float; val cr: Float; val cb: Float
+        if (horizontal) {
+            ct = 0f; cb = size.height
+            if (side < 0) { cl = 0f; cr = band } else { cl = size.width - band; cr = size.width }
+        } else {
+            cl = 0f; cr = size.width
+            if (side < 0) { ct = 0f; cb = band } else { ct = size.height - band; cb = size.height }
         }
-        // vertical guide for the seam area
-        val gx = if (dir > 0) size.width * OVERLAP else size.width * (1f - OVERLAP)
-        drawLine(Color.White.copy(alpha = 0.35f), Offset(gx, 0f), Offset(gx, size.height), 2f)
-    }
-}
-
-/** Phone roll in degrees (portrait); positive = top of the phone tilted to the right. */
-@Composable
-private fun rememberRoll(ctx: Context): androidx.compose.runtime.State<Float> {
-    val state = remember { mutableFloatStateOf(0f) }
-    DisposableEffect(Unit) {
-        val sm = ctx.getSystemService(Context.SENSOR_SERVICE) as SensorManager
-        val sensor = sm.getDefaultSensor(Sensor.TYPE_GRAVITY) ?: sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
-        val listener = object : SensorEventListener {
-            override fun onSensorChanged(e: SensorEvent) {
-                val r = Math.toDegrees(atan2(-e.values[0].toDouble(), e.values[1].toDouble())).toFloat()
-                state.floatValue = state.floatValue * 0.8f + r * 0.2f
+        if (img != null) {
+            val shift = -dir * (1f - OVERLAP) * extent
+            val off = if (horizontal) Offset(shift * ax, 0f) else Offset(0f, shift * ay)
+            clipRect(cl, ct, cr, cb) {
+                drawImage(img, dstOffset = IntOffset(off.x.roundToInt(), off.y.roundToInt()),
+                    dstSize = IntSize(size.width.roundToInt(), size.height.roundToInt()), alpha = 0.5f)
             }
-            override fun onAccuracyChanged(s: Sensor?, a: Int) {}
         }
-        sm.registerListener(listener, sensor, SensorManager.SENSOR_DELAY_UI)
-        onDispose { sm.unregisterListener(listener) }
+        val edge = Color.White.copy(alpha = 0.35f)
+        if (horizontal) { val x = if (side < 0) band else size.width - band; drawLine(edge, Offset(x, 0f), Offset(x, size.height), 2f) }
+        else { val y = if (side < 0) band else size.height - band; drawLine(edge, Offset(0f, y), Offset(size.width, y), 2f) }
+        // level: the true horizon, whichever way the phone is held
+        val c = Offset(size.width / 2, size.height / 2)
+        drawCircle(Color.White.copy(alpha = 0.6f), 6f, c)
+        rotate(-roll, c) {
+            val len = minOf(size.width, size.height) * 0.3f
+            drawLine(if (level) Color(0xFF7CD67C) else Color(0xFFFFB74D), Offset(c.x - len, c.y), Offset(c.x + len, c.y), 4f)
+        }
     }
-    return state
 }

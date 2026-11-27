@@ -15,8 +15,12 @@ import kotlin.math.sin
 import kotlin.math.sqrt
 
 object ImageOps {
-    const val FULL_HEIGHT = 2400
-    const val SMALL_HEIGHT = 600
+    /** longest side of the rectified photo kept for export */
+    const val FULL_SIDE = 2400
+    /** longest side of the preview copy used in the editor and for alignment */
+    const val SMALL_SIDE = 800
+    /** longest side of the original kept to redo rectification */
+    const val RAW_SIDE = 3000
 
     /**
      * Rotates the raw camera frame upright (sensor rotation) and levels it (phone roll),
@@ -77,13 +81,14 @@ object ImageOps {
     data class Match(val dx: Float, val dy: Float, val score: Float)
 
     /**
-     * Finds where the right part of [prev] appears in the left part of [next] (normalised cross-correlation).
-     * Returns dx/dy of [next] relative to [prev], in height units.
-     * Coarse search at 160 px height, refined at 400 px height.
+     * Finds where the right part of [prevBmp] appears in the left part of [nextBmp] (normalised cross-correlation).
+     * [prevH]/[nextH] are the photos' heights in strip units, so both are compared at the same scale.
+     * Returns dx/dy of next relative to prev, in strip units. Coarse search, then a fine refinement.
      */
-    fun align(prevBmp: Bitmap, nextBmp: Bitmap): Match {
+    fun align(prevBmp: Bitmap, prevH: Float, nextBmp: Bitmap, nextH: Float): Match {
         val coarseH = 160
-        val a = toGray(prevBmp, coarseH); val b = toGray(nextBmp, coarseH)
+        val pc = coarseH / prevH                    // coarse pixels per unit
+        val a = toGray(prevBmp, coarseH); val b = toGray(nextBmp, (nextH * pc).roundToInt().coerceAtLeast(16))
         val tx0 = (a.w * 0.62f).toInt(); val tx1 = (a.w * 0.88f).toInt()
         val ty0 = (a.h * 0.28f).toInt(); val ty1 = (a.h * 0.72f).toInt()
         var best = Triple(0, 0, -2f)
@@ -97,8 +102,9 @@ object ImageOps {
         }
         // refine
         val fineH = 400
-        val k = fineH.toFloat() / coarseH
-        val fa = toGray(prevBmp, fineH); val fb = toGray(nextBmp, fineH)
+        val pf = fineH / prevH
+        val k = pf / pc
+        val fa = toGray(prevBmp, fineH); val fb = toGray(nextBmp, (nextH * pf).roundToInt().coerceAtLeast(16))
         val ftx0 = (tx0 * k).toInt(); val fty0 = (ty0 * k).toInt()
         val ftw = (tw * k).toInt(); val fth = ((ty1 - ty0) * k).toInt()
         var fbest = Triple((best.first * k).toInt(), (best.second * k).toInt(), -2f)
@@ -110,7 +116,14 @@ object ImageOps {
         // prev point (ftx0, fty0) == next point (x, fty0+dy)  =>  X_next = X_prev + ftx0 - x
         val dxPx = ftx0 - fbest.first
         val dyPx = -fbest.second
-        return Match(dxPx.toFloat() / fineH, dyPx.toFloat() / fineH, maxOf(fbest.third, best.third))
+        return Match(dxPx / pf, dyPx / pf, maxOf(fbest.third, best.third))
+    }
+
+    fun scaleToLongSide(b: Bitmap, side: Int): Bitmap {
+        val long = maxOf(b.width, b.height)
+        if (long <= side) return b
+        val k = side.toFloat() / long
+        return Bitmap.createScaledBitmap(b, (b.width * k).roundToInt().coerceAtLeast(1), (b.height * k).roundToInt().coerceAtLeast(1), true)
     }
 
     private fun ncc(a: Gray, ax: Int, ay: Int, w: Int, h: Int, b: Gray, bx: Int, by: Int): Float {

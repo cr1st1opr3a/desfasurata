@@ -15,6 +15,7 @@ import androidx.compose.runtime.setValue
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        Orientation.start(applicationContext)
         val session = Session(applicationContext).apply { load() }
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {

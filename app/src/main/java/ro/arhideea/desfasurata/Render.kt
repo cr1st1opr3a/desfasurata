@@ -24,7 +24,7 @@ object Render {
 
     /**
      * Draws all photos onto [c]. [sx]/[sy] map strip units to canvas pixels, [ppu] = pixels per unit.
-     * [bitmapFor] returns the bitmap for photo i (its height = 1 unit).
+     * [bitmapFor] returns the bitmap for photo i (its height = the photo's h, in units).
      */
     fun strip(
         c: Canvas, session: Session, gains: List<Light.Gain>?, ppu: Float,
@@ -40,10 +40,10 @@ object Render {
             val feather = if (i > 0) minOf(FEATHER, session.shots[i].cut, (vr - vl) * 0.5f) else 0f
             vl -= feather
             val bmp = bitmapFor(i) ?: continue
-            val k = bmp.height.toFloat()
+            val k = bmp.height / session.shots[i].h   // bitmap pixels per unit
             val srcL = ((vl - xs[i]) * k).roundToInt().coerceIn(0, bmp.width)
             val srcR = ((vr - xs[i]) * k).roundToInt().coerceIn(0, bmp.width)
-            val dst = RectF(sx(xs[i] + srcL / k), sy(ys[i]), sx(xs[i] + srcR / k), sy(ys[i] + 1f))
+            val dst = RectF(sx(xs[i] + srcL / k), sy(ys[i]), sx(xs[i] + srcR / k), sy(ys[i] + session.shots[i].h))
             piece(c, bmp, Rect(srcL, 0, srcR, bmp.height), dst, gains?.getOrNull(i), feather * ppu)
             if (recycleAfter) bmp.recycle()
         }
