@@ -59,12 +59,12 @@ object Pipeline {
         val full: Bitmap
         if (res != null) {
             full = res.bitmap
-            shot.w = res.w; shot.h = res.h; shot.left = res.left; shot.top = res.top
+            shot.w = res.w; shot.h = res.h; shot.left = res.left; shot.top = res.top; shot.scale = 1f
         } else {
             // too oblique to rectify: keep the photo as it is, at the same scale
             full = ImageOps.scaleToLongSide(raw, ImageOps.FULL_SIDE)
             shot.w = raw.width / shot.fpx; shot.h = raw.height / shot.fpx
-            shot.left = -shot.w / 2; shot.top = -shot.h / 2
+            shot.left = -shot.w / 2; shot.top = -shot.h / 2; shot.scale = 1f
         }
         ImageOps.saveJpeg(full, session.fullFile(shot.id))
         val small = ImageOps.scaleToLongSide(full, ImageOps.SMALL_SIDE)
@@ -82,6 +82,11 @@ object Pipeline {
             val m = ImageOps.align(a, left.h, b, right.h)
             if (m.score > 0.35f && m.dx > 0.05f * left.w && m.dx < left.w) {
                 right.dx = m.dx; right.dy = m.dy
+                if (m.score > 0.5f && m.scale != 1f) {
+                    // the facade looks larger/smaller in this photo: bring it to the neighbour's scale
+                    val f = 1f / m.scale
+                    right.w *= f; right.h *= f; right.left *= f; right.top *= f; right.scale *= f
+                }
             } else {
                 right.dx = left.w * (1f - OVERLAP); right.dy = 0f
             }
@@ -89,6 +94,12 @@ object Pipeline {
         }
         a?.recycle(); b?.recycle()
         right.cut = session.defaultCut(i)
+    }
+
+    /** Runs the automatic alignment again for every join (position and scale). */
+    fun realign(session: Session, progress: (Int, Int) -> Unit = { _, _ -> }) {
+        for (i in 1 until session.shots.size) { progress(i, session.shots.size - 1); place(session, i) }
+        session.clampCuts()
     }
 
     /** New facade direction: re-rectify every photo and place them again. */

@@ -128,6 +128,17 @@ fun EditorScreen(session: Session, version: Int, changed: () -> Unit, onBack: ()
                     local++
                 }
             }, label = { Text("Facade line") })
+            if (session.shots.size > 1) FilterChip(selected = false, enabled = working == null, onClick = {
+                working = "Aligning…"
+                scope.launch {
+                    runCatching {
+                        withContext(Dispatchers.Default) {
+                            Pipeline.realign(session) { k, n -> working = "Aligning join $k/$n…" }
+                        }
+                    }.onFailure { Toast.makeText(ctx, "Failed: ${it.message}", Toast.LENGTH_LONG).show() }
+                    working = null; reload++; changed()
+                }
+            }, label = { Text("Re-align") })
             FilterChip(selected = cropMode, onClick = {
                 cropMode = !cropMode
                 if (cropMode) lineMode = false
@@ -271,8 +282,8 @@ fun EditorScreen(session: Session, version: Int, changed: () -> Unit, onBack: ()
                     val i = session.shots.indices.firstOrNull { k -> val (l, r) = session.visibleRange(k); mid >= l && mid < r } ?: 0
                     val sh = session.shots[i]
                     // ends in the virtual (normalised) view of photo i
-                    val x1 = line[0] - xs[i] + sh.left; val y1 = line[1] - ys[i] + sh.top
-                    val x2 = line[2] - xs[i] + sh.left; val y2 = line[3] - ys[i] + sh.top
+                    val x1 = (line[0] - xs[i] + sh.left) / sh.scale; val y1 = (line[1] - ys[i] + sh.top) / sh.scale
+                    val x2 = (line[2] - xs[i] + sh.left) / sh.scale; val y2 = (line[3] - ys[i] + sh.top) / sh.scale
                     val newHeading = Rectify.headingFromLine(session.heading, x1, y1, x2, y2)
                     working = "Straightening…"
                     scope.launch {

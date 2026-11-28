@@ -78,45 +78,55 @@ object ImageOps {
         return Gray(w, height, px)
     }
 
-    data class Match(val dx: Float, val dy: Float, val score: Float)
+    /** [scale]: how much larger the facade appears in next than in prev (next was taken closer when > 1). */
+    data class Match(val dx: Float, val dy: Float, val score: Float, val scale: Float = 1f)
 
     /**
-     * Finds where the right part of [prevBmp] appears in the left part of [nextBmp] (normalised cross-correlation).
-     * [prevH]/[nextH] are the photos' heights in strip units, so both are compared at the same scale.
-     * Returns dx/dy of next relative to prev, in strip units. Coarse search, then a fine refinement.
+     * Finds where the right part of [prevBmp] appears in the left part of [nextBmp] (normalised cross-correlation),
+     * also trying small scale differences (the phone a bit closer to or farther from the facade).
+     * [prevH]/[nextH] are the photos' heights in strip units. Returns dx/dy of next relative to prev in strip units,
+     * measured after next is rescaled by 1/scale.
      */
     fun align(prevBmp: Bitmap, prevH: Float, nextBmp: Bitmap, nextH: Float): Match {
-        val coarseH = 160
+        val coarseH = 140
         val pc = coarseH / prevH                    // coarse pixels per unit
-        val a = toGray(prevBmp, coarseH); val b = toGray(nextBmp, (nextH * pc).roundToInt().coerceAtLeast(16))
+        val a = toGray(prevBmp, coarseH)
         val tx0 = (a.w * 0.62f).toInt(); val tx1 = (a.w * 0.88f).toInt()
         val ty0 = (a.h * 0.28f).toInt(); val ty1 = (a.h * 0.72f).toInt()
-        var best = Triple(0, 0, -2f)
+        val tw = tx1 - tx0; val th = ty1 - ty0
         val maxDy = (a.h * 0.22f).toInt()
-        val tw = tx1 - tx0
-        for (dy in -maxDy..maxDy) {
-            for (x in 0..(b.w * 0.6f).toInt() - tw) {
-                val sc = ncc(a, tx0, ty0, tw, ty1 - ty0, b, x, ty0 + dy)
-                if (sc > best.third) best = Triple(x, dy, sc)
+        var best = Triple(0, 0, -2f); var bestK = 1f
+        var k = 0.86f
+        while (k <= 1.165f) {
+            val b = toGray(nextBmp, (nextH * pc / k).roundToInt().coerceAtLeast(16))
+            for (dy in -maxDy..maxDy) {
+                for (x in 0..(b.w * 0.6f).toInt() - tw) {
+                    val sc = ncc(a, tx0, ty0, tw, th, b, x, ty0 + dy)
+                    if (sc > best.third) { best = Triple(x, dy, sc); bestK = k }
+                }
             }
+            k += 0.02f
         }
-        // refine
+        // refine position and scale
         val fineH = 400
         val pf = fineH / prevH
-        val k = pf / pc
-        val fa = toGray(prevBmp, fineH); val fb = toGray(nextBmp, (nextH * pf).roundToInt().coerceAtLeast(16))
-        val ftx0 = (tx0 * k).toInt(); val fty0 = (ty0 * k).toInt()
-        val ftw = (tw * k).toInt(); val fth = ((ty1 - ty0) * k).toInt()
-        var fbest = Triple((best.first * k).toInt(), (best.second * k).toInt(), -2f)
+        val r = pf / pc
+        val fa = toGray(prevBmp, fineH)
+        val ftx0 = (tx0 * r).toInt(); val fty0 = (ty0 * r).toInt()
+        val ftw = (tw * r).toInt(); val fth = (th * r).toInt()
+        var fbest = Triple((best.first * r).toInt(), (best.second * r).toInt(), -2f); var fk = bestK
         val cx = fbest.first; val cy = fbest.second
-        for (dy in cy - 4..cy + 4) for (x in cx - 4..cx + 4) {
-            val sc = ncc(fa, ftx0, fty0, ftw, fth, fb, x, fty0 + dy)
-            if (sc > fbest.third) fbest = Triple(x, dy, sc)
+        for (kk in listOf(bestK - 0.01f, bestK - 0.005f, bestK, bestK + 0.005f, bestK + 0.01f)) {
+            val fb = toGray(nextBmp, (nextH * pf / kk).roundToInt().coerceAtLeast(16))
+            for (dy in cy - 5..cy + 5) for (x in cx - 5..cx + 5) {
+                val sc = ncc(fa, ftx0, fty0, ftw, fth, fb, x, fty0 + dy)
+                if (sc > fbest.third) { fbest = Triple(x, dy, sc); fk = kk }
+            }
         }
-        // prev point (ftx0, fty0) == next point (x, fty0+dy)  =>  X_next = X_prev + ftx0 - x
+        // prev point (ftx0, fty0) == rescaled next point (x, fty0+dy)
         val dxPx = ftx0 - fbest.first
         val dyPx = -fbest.second
-        return Match(dxPx / pf, dyPx / pf, maxOf(fbest.third, best.third))
+        return Match(dxPx / pf, dyPx / pf, maxOf(fbest.third, best.third), fk)
     }
 
     fun scaleToLongSide(b: Bitmap, side: Int): Bitmap {

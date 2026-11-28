@@ -29,6 +29,8 @@ data class Shot(
     val rot: FloatArray? = null,
     /** focal length in pixels of the stored raw photo */
     val fpx: Float = 0f,
+    /** size correction applied to match the neighbour (taken closer/farther); w, h, left, top already include it */
+    var scale: Float = 1f,
 )
 
 class Session(private val ctx: Context) {
@@ -132,7 +134,7 @@ class Session(private val ctx: Context) {
                 put("cut", s.cut.toDouble()); put("score", s.score.toDouble())
                 put("w", s.w.toDouble()); put("h", s.h.toDouble())
                 put("left", s.left.toDouble()); put("top", s.top.toDouble())
-                put("fpx", s.fpx.toDouble())
+                put("fpx", s.fpx.toDouble()); put("scale", s.scale.toDouble())
                 s.rot?.let { r -> put("rot", JSONArray().apply { r.forEach { put(it.toDouble()) } }) }
             })
         }
@@ -165,6 +167,7 @@ class Session(private val ctx: Context) {
                     left = j.optDouble("left", 0.0).toFloat(), top = j.optDouble("top", 0.0).toFloat(),
                     rot = j.optJSONArray("rot")?.let { a -> FloatArray(9) { a.getDouble(it).toFloat() } },
                     fpx = j.optDouble("fpx", 0.0).toFloat(),
+                    scale = j.optDouble("scale", 1.0).toFloat(),
                 )
                 if (fullFile(s.id).exists()) shots += s
             }
